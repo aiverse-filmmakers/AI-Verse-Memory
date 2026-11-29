@@ -96,6 +96,9 @@ def flaky_open(module, target, failures, error=None):
 
 class MutationLockTests(unittest.TestCase):
     def setUp(self):
+        window = mock.patch.object(PB, "LOCK_RELEASE_BUSY_SECONDS", 1)
+        window.start()
+        self.addCleanup(window.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "agent"
@@ -189,19 +192,54 @@ class MutationLockTests(unittest.TestCase):
                 raise PermissionError("not allowed")
             return real_unlink(path, *args, **kwargs)
 
-        original_wait = PB.LOCK_WAIT_SECONDS
-        PB.LOCK_WAIT_SECONDS = 30
         started = time.monotonic()
-        try:
-            with mock.patch.object(Path, "unlink", refuse):
-                with self.assertRaises(RuntimeError) as caught:
-                    with mem.public_beta_mutation_lock(self.root, mem.MODE_STANDALONE):
-                        pass
-        finally:
-            PB.LOCK_WAIT_SECONDS = original_wait
+        with mock.patch.object(PB, "_is_windows", lambda: False), \
+                mock.patch.object(PB, "LOCK_WAIT_SECONDS", 30), \
+                mock.patch.object(Path, "unlink", refuse):
+            with self.assertRaises(RuntimeError) as caught:
+                with mem.public_beta_mutation_lock(self.root, mem.MODE_STANDALONE):
+                    pass
         self.assertIn("Could not clear stale", str(caught.exception))
         self.assertLess(time.monotonic() - started, 5.0)
         self.assertFalse(self.guard.exists())
+
+    def test_windows_unremovable_stale_lock_stops_at_the_deadline(self):
+        write_lock(self.lock, DEAD_PID, age_seconds=3600)
+        unlink, _ = flaky_unlink(self.lock, 10 ** 6)
+        started = time.monotonic()
+        with mock.patch.object(PB, "_is_windows", lambda: True), \
+                mock.patch.object(PB, "LOCK_WAIT_SECONDS", 0.3), \
+                mock.patch.object(PB, "LOCK_UNLINK_PAUSE_SECONDS", 0.001), \
+                mock.patch.object(Path, "unlink", unlink):
+            with self.assertRaises(RuntimeError) as caught:
+                with mem.public_beta_mutation_lock(self.root, mem.MODE_STANDALONE):
+                    pass
+        self.assertIn("Timed out", str(caught.exception))
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertFalse(self.guard.exists())
+
+    def test_windows_release_outlasts_a_long_busy_spell(self):
+        unlink, state = flaky_unlink(self.lock, 25)
+        with mock.patch.object(PB, "_is_windows", lambda: True), \
+                mock.patch.object(PB, "LOCK_UNLINK_PAUSE_SECONDS", 0.001), \
+                mock.patch.object(Path, "unlink", unlink):
+            with mem.public_beta_mutation_lock(self.root, mem.MODE_STANDALONE):
+                pass
+        self.assertEqual(state["calls"], 26)
+        self.assertFalse(self.lock.exists())
+
+    def test_process_never_waits_on_a_lock_it_failed_to_delete(self):
+        unlink, _ = flaky_unlink(self.lock, 1000)
+        with mock.patch.object(PB, "LOCK_RELEASE_BUSY_SECONDS", 0.05), \
+                mock.patch.object(PB, "LOCK_UNLINK_PAUSE_SECONDS", 0.001), \
+                mock.patch.object(Path, "unlink", unlink), contextlib.redirect_stderr(io.StringIO()):
+            with mem.public_beta_mutation_lock(self.root, mem.MODE_STANDALONE):
+                pass
+        self.assertTrue(self.lock.exists())
+        with mock.patch.object(PB, "LOCK_WAIT_SECONDS", 0.5):
+            with mem.public_beta_mutation_lock(self.root, mem.MODE_STANDALONE):
+                pass
+        self.assertFalse(self.lock.exists())
 
     def test_release_retries_when_the_file_is_briefly_in_use(self):
         unlink, state = flaky_unlink(self.lock, 2)
@@ -346,7 +384,15 @@ class MutationLockTests(unittest.TestCase):
             )
             for _ in range(count)
         ]
-        outputs = [proc.communicate(timeout=120) for proc in procs]
+        outputs = []
+        try:
+            for proc in procs:
+                outputs.append(proc.communicate(timeout=120))
+        except subprocess.TimeoutExpired:
+            for proc in procs:
+                proc.kill()
+            errors = "\n".join(proc.communicate()[1] or "" for proc in procs[len(outputs):])
+            self.fail(f"workers hung; counter={counter.read_text(encoding='utf-8')!r} stderr:\n{errors}")
         for proc, (out, err) in zip(procs, outputs):
             self.assertEqual(proc.returncode, 0, err)
             self.assertEqual(out.strip(), "ok", err)
@@ -391,6 +437,9 @@ class MutationLockTests(unittest.TestCase):
 
 class RegistryLockTests(unittest.TestCase):
     def setUp(self):
+        window = mock.patch.object(install, "REGISTRY_RELEASE_BUSY_SECONDS", 1)
+        window.start()
+        self.addCleanup(window.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.target = Path(self._tmp.name)
@@ -525,6 +574,41 @@ class RegistryLockTests(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith("warning: could not remove the Memory lock file"))
 
+    def test_windows_release_outlasts_a_long_busy_spell(self):
+        unlink, state = flaky_unlink(self.lock, 25)
+        with mock.patch.object(install, "_is_windows", lambda: True), \
+                mock.patch.object(install, "REGISTRY_UNLINK_PAUSE_SECONDS", 0.001), \
+                mock.patch.object(Path, "unlink", unlink):
+            with install._registry_lock(self.target):
+                pass
+        self.assertEqual(state["calls"], 26)
+        self.assertFalse(self.lock.exists())
+
+    def test_process_clears_a_lock_it_failed_to_delete(self):
+        unlink, _ = flaky_unlink(self.lock, 1000)
+        with mock.patch.object(install, "REGISTRY_RELEASE_BUSY_SECONDS", 0.05), \
+                mock.patch.object(install, "REGISTRY_UNLINK_PAUSE_SECONDS", 0.001), \
+                mock.patch.object(Path, "unlink", unlink), contextlib.redirect_stderr(io.StringIO()):
+            with install._registry_lock(self.target):
+                pass
+        self.assertTrue(self.lock.exists())
+        with install._registry_lock(self.target):
+            pass
+        self.assertFalse(self.lock.exists())
+
+    def test_windows_unremovable_stale_lock_reports_busy(self):
+        write_lock(self.lock, DEAD_PID, age_seconds=3600)
+        unlink, _ = flaky_unlink(self.lock, 10 ** 6)
+        with mock.patch.object(install, "_is_windows", lambda: True), \
+                mock.patch.object(install, "REGISTRY_CLEAR_WAIT_SECONDS", 0.2), \
+                mock.patch.object(install, "REGISTRY_UNLINK_PAUSE_SECONDS", 0.001), \
+                mock.patch.object(Path, "unlink", unlink):
+            with self.assertRaises(RuntimeError) as caught:
+                with install._registry_lock(self.target):
+                    pass
+        self.assertIn("busy", str(caught.exception))
+        self.assertFalse(self.guard.exists())
+
     def test_unremovable_stale_lock_fails_with_plain_error(self):
         write_lock(self.lock, DEAD_PID, age_seconds=3600)
         real_unlink = Path.unlink
@@ -534,7 +618,7 @@ class RegistryLockTests(unittest.TestCase):
                 raise PermissionError("not allowed")
             return real_unlink(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "unlink", refuse):
+        with mock.patch.object(install, "_is_windows", lambda: False), mock.patch.object(Path, "unlink", refuse):
             with self.assertRaises(RuntimeError) as caught:
                 with install._registry_lock(self.target):
                     pass

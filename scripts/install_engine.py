@@ -332,6 +332,10 @@ REGISTRY_LOCK_STALE_SECONDS = 600
 REGISTRY_GUARD_STALE_SECONDS = 30
 REGISTRY_UNLINK_ATTEMPTS = 5
 REGISTRY_UNLINK_PAUSE_SECONDS = 0.05
+# Windows: how long a release keeps trying while other programs have the file open.
+REGISTRY_RELEASE_BUSY_SECONDS = 10
+# Tokens this process finished with but could not delete. They are safe to clear.
+_ABANDONED_TOKENS: set = set()
 # How long to wait for another installer that is clearing a stale lock.
 REGISTRY_CLEAR_WAIT_SECONDS = 10
 
@@ -363,6 +367,8 @@ def _registry_lock_is_stale(lock: Path) -> bool:
         age = max(0.0, time.time() - lock.stat().st_mtime)
     except OSError:
         return False
+    if str(_read_json_object(lock).get("token") or "") in _ABANDONED_TOKENS:
+        return True
     if age < REGISTRY_LOCK_STALE_SECONDS:
         return False
     try:
@@ -391,10 +397,14 @@ def _busy_error(exc: BaseException) -> bool:
 def _release_token_file(path: Path, token: str) -> None:
     """Remove a lock or guard file, but only if it still carries our token.
 
-    Runs in finally blocks: a busy file is retried briefly and then given up
-    with a one line warning, so the real error is never hidden.
+    Runs in finally blocks: a failed delete is retried and then given up with a
+    one line warning, so the real error is never hidden. On Windows a busy file
+    is retried for much longer. A token that is given up is remembered, so this
+    process never waits on its own leftover.
     """
-    for attempt in range(REGISTRY_UNLINK_ATTEMPTS):
+    attempts = 0
+    busy_deadline = time.monotonic() + REGISTRY_RELEASE_BUSY_SECONDS
+    while True:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict) or payload.get("token") != token:
@@ -405,9 +415,15 @@ def _release_token_file(path: Path, token: str) -> None:
             return
         except ValueError:
             return
-        except OSError:
-            if attempt + 1 < REGISTRY_UNLINK_ATTEMPTS:
-                time.sleep(REGISTRY_UNLINK_PAUSE_SECONDS)
+        except OSError as exc:
+            attempts += 1
+            if attempts >= REGISTRY_UNLINK_ATTEMPTS and not (
+                _busy_error(exc) and time.monotonic() < busy_deadline
+            ):
+                break
+            # An uneven pause, so the retries do not stay in step with waiters.
+            time.sleep(REGISTRY_UNLINK_PAUSE_SECONDS * (0.2 + (uuid.uuid4().int % 100) / 100))
+    _ABANDONED_TOKENS.add(token)
     try:
         print(
             f"warning: could not remove the Memory lock file {path}; it will be cleared later as stale.",

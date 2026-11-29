@@ -34,6 +34,10 @@ LOCK_WAIT_SECONDS = 120
 LOCK_GUARD_STALE_SECONDS = 30
 LOCK_UNLINK_ATTEMPTS = 5
 LOCK_UNLINK_PAUSE_SECONDS = 0.05
+# Windows: how long a release keeps trying while other programs have the file open.
+LOCK_RELEASE_BUSY_SECONDS = 10
+# Tokens this process finished with but could not delete. They are safe to clear.
+_ABANDONED_TOKENS: set = set()
 _LOCK_LOCAL = threading.local()
 _LOCK_PROCESS_GUARD = threading.Lock()
 _LOCK_PROCESS_LOCKS: Dict[str, threading.Lock] = {}
@@ -284,11 +288,16 @@ def _lock_is_stale(lock: Path) -> bool:
         return False
 
     pid = 0
+    token = ""
     try:
         payload = json.loads(lock.read_text(encoding="utf-8"))
         pid = int(payload.get("pid") or 0)
+        token = str(payload.get("token") or "")
     except Exception:
         pid = 0
+
+    if token and token in _ABANDONED_TOKENS:
+        return True
 
     # A parsed dead owner is safe to reclaim quickly after a short creation
     # grace. This prevents crashed processes from forcing healthy callers to
@@ -385,11 +394,15 @@ def _release_lock_file(path: Path, token: str) -> None:
     """Remove a lock or guard file, but only if it still carries our token.
 
     A file with someone else's token (or no readable token) is never ours to
-    delete. This runs in finally blocks: a busy file is retried briefly and then
+    delete. This runs in finally blocks: a failed delete is retried and then
     given up with a one line warning, and a failure here must never hide the
-    real error.
+    real error. On Windows, waiters reading the file can block the delete many
+    times in a row, so a busy file is retried for much longer. A token that is
+    given up is remembered, so this process never waits on its own leftover.
     """
-    for attempt in range(LOCK_UNLINK_ATTEMPTS):
+    attempts = 0
+    busy_deadline = time.monotonic() + LOCK_RELEASE_BUSY_SECONDS
+    while True:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict) or payload.get("token") != token:
@@ -400,9 +413,15 @@ def _release_lock_file(path: Path, token: str) -> None:
             return
         except ValueError:
             return
-        except OSError:
-            if attempt + 1 < LOCK_UNLINK_ATTEMPTS:
-                time.sleep(LOCK_UNLINK_PAUSE_SECONDS)
+        except OSError as exc:
+            attempts += 1
+            if attempts >= LOCK_UNLINK_ATTEMPTS and not (
+                _busy_error(exc) and time.monotonic() < busy_deadline
+            ):
+                break
+            # An uneven pause, so the retries do not stay in step with waiters.
+            time.sleep(LOCK_UNLINK_PAUSE_SECONDS * (0.2 + (uuid.uuid4().int % 100) / 100))
+    _ABANDONED_TOKENS.add(token)
     try:
         print(
             f"warning: could not remove the Memory lock file {path}; it will be cleared later as stale.",
