@@ -34,7 +34,7 @@ KNOWN_HOLDERS = [
     ("SKILL.md", r"(?m)^version:\s*[\"']?([^\s\"']+)[\"']?\s*$"),
     ("scripts/memory_engine.py", r'(?m)^VERSION\s*=\s*["\']([^"\']+)["\']'),
     ("scripts/install_engine.py", r'(?m)^VERSION\s*=\s*["\']([^"\']+)["\']'),
-    ("README.md", r"Current development version:\s*\*\*([^*\s]+)\*\*"),
+    ("README.md", r"Current (?:development )?version:\s*\*\*([^*\s]+)\*\*"),
 ]
 # Other holders are found by looking at the accepted commit itself.
 DISCOVERED_PY = re.compile(r'(?m)^(?:__version__|VERSION)\s*=\s*["\']([^"\']+)["\']')
