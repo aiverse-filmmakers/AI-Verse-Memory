@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-VERSION = "0.3.0-beta.2.dev0"
+VERSION = "0.3.1-beta.2"
 REPO_RAW = "https://raw.githubusercontent.com/aiverse-filmmakers/AI-Verse-Memory"
 # The descriptor that records the accepted release. Its "revision" is the commit
 # a member install must use. The bootstrap scripts read it the same way.
